@@ -1,6 +1,7 @@
 import argparse
 import getpass
 import io
+import json
 import re
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ try:
     from yt_dlp import YoutubeDL, parse_options
     from yt_dlp.cookies import CookieLoadError
     from yt_dlp.postprocessor.common import PostProcessor
-    from yt_dlp.utils import MEDIA_EXTENSIONS, PostProcessingError
+    from yt_dlp.utils import MEDIA_EXTENSIONS, PostProcessingError, locked_file
 except ModuleNotFoundError as error:
     if error.name != "yt_dlp":
         raise
@@ -110,6 +111,15 @@ def english_tracks(tracks, *, automatic=False):
             yield lang, formats
 
 
+def local_english_subtitles(base):
+    matches = {}
+    for path in sorted(base.parent.glob(f"{escape(base.name)}.[eE][nN]*.srt")):
+        lang = path.stem[len(base.name) + 1:]
+        if ENGLISH_LANG.match(lang) and has_content(path):
+            matches[lang] = path
+    return matches
+
+
 class PlaylistDownloader(YoutubeDL):
     def existing_file(self, filepaths, *, default_overwrite=True):
         filepaths = tuple(filepaths)
@@ -132,13 +142,8 @@ class PlaylistDownloader(YoutubeDL):
     def _write_subtitles(self, info_dict, filename):
         output_name = self.prepare_filename(info_dict, "subtitle")
         if output_name:
-            base = Path(output_name)
             requested = info_dict.get("requested_subtitles") or {}
-            matches = {}
-            for path in sorted(base.parent.glob(f"{escape(base.stem)}.[eE][nN]*.srt")):
-                lang = path.stem[len(base.stem) + 1:]
-                if ENGLISH_LANG.match(lang) and path.is_file():
-                    matches[lang] = path
+            matches = local_english_subtitles(Path(output_name).with_suffix(""))
             if matches:
                 lang = next((code for code in requested if code in matches), next(iter(matches)))
                 path = str(matches[lang])
@@ -190,102 +195,162 @@ def single_line_srt(source):
     return "\n".join(blocks)
 
 
-class BurnSubtitlesPP(PostProcessor):
+def has_content(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
+class CollectDownloadsPP(PostProcessor):
+    def __init__(self):
+        super().__init__()
+        self.downloads = []
+
     def run(self, info):
         video = Path(info["filepath"])
-        subtitles = info.get("requested_subtitles")
-        if not subtitles:
-            return [], info
+        if not has_content(video):
+            raise PostProcessingError(f"找不到已下载的视频：{video}")
 
-        track = next(iter(subtitles.values()))
-        subtitle_path = track.get("filepath")
-        if not subtitle_path:
-            raise PostProcessingError(f"英文字幕下载失败，无法烧录：{video.name}")
+        subtitle_path = None
+        for track in (info.get("requested_subtitles") or {}).values():
+            subtitle_path = track.get("filepath")
+            if not subtitle_path or Path(subtitle_path).suffix.lower() != ".srt" or not has_content(Path(subtitle_path)):
+                raise PostProcessingError(f"英文 SRT 字幕下载或转换失败：{video.name}")
 
-        subtitle = Path(subtitle_path)
-        if subtitle.suffix.lower() != ".srt" or not subtitle.is_file():
-            raise PostProcessingError(f"找不到可烧录的 SRT 字幕：{subtitle}")
-
-        output = video.with_name(f"{video.stem}.single-line.burned.mp4")
-        if output.is_file() and output.stat().st_size > 0:
-            self.to_screen(f"已有 {output.name}，跳过烧录")
-            return [], info
-
-        self.to_screen(f"使用 VideoCaptioner 烧录字幕：{subtitle.name}")
-        try:
-            with TemporaryDirectory(prefix=".burn-", dir=video.parent) as temp_dir:
-                temp_path = Path(temp_dir)
-                single_line = temp_path / "subtitle.srt"
-                subtitle_text = subtitle.read_text(encoding="utf-8-sig")
-                single_line.write_text(single_line_srt(subtitle_text), encoding="utf-8")
-                rendered = temp_path / "video.mp4"
-                subprocess.run([
-                    "videocaptioner", "synthesize", str(video), "-s", str(single_line),
-                    "--subtitle-mode", "hard", "-o", str(rendered),
-                ], check=True)
-                if not rendered.is_file() or rendered.stat().st_size == 0:
-                    raise PostProcessingError(f"VideoCaptioner 未生成视频：{output.name}")
-                rendered.replace(output)
-        except (OSError, UnicodeError, subprocess.CalledProcessError) as error:
-            raise PostProcessingError(f"字幕烧录失败（{video.name}）：{error}") from error
-
-        self.to_screen(f"硬字幕视频已保存：{output}")
+        self.downloads.append((str(video), subtitle_path))
         return [], info
 
 
-def main():
-    parser = argparse.ArgumentParser(description="下载最高 1080p 的 YouTube 视频，并烧录可用的英文字幕。")
-    parser.add_argument("--first-only", action="store_true", help="试跑模式，仅下载播放列表第一条视频。")
-    parser.add_argument("--url", metavar="URL", help="YouTube 视频或播放列表链接。省略时交互询问。")
-    auth = parser.add_mutually_exclusive_group()
-    auth.add_argument(
-        "--cookie",
-        metavar="HEADER",
-        help="YouTube 的 Cookie 请求头，例如 'name=value; other=value'。留空则匿名访问。",
-    )
-    auth.add_argument(
-        "--cookies-from-browser",
-        metavar="BROWSER[+KEYRING][:PROFILE][::CONTAINER]",
-        help="使用已登录 YouTube 的浏览器会话，例如 firefox、chrome 或 'chrome:Profile 1'。",
-    )
-    args = parser.parse_args()
-    browser_spec = None
-    if args.cookies_from_browser is not None:
-        browser = args.cookies_from_browser.strip()
-        if not browser:
-            parser.error("--cookies-from-browser 需要指定浏览器。")
-        try:
-            parsed = parse_options(["--ignore-config", f"--cookies-from-browser={browser}"])
-        except OptParseError:
-            parser.error("--cookies-from-browser 的浏览器或配置格式无效，请查看 --help。")
-        browser_spec = parsed.ydl_opts["cookiesfrombrowser"]
+def burn_subtitles(video, subtitle):
+    output_name = f"{video.stem}.single-line.burned.mp4"
+    output = video.parent / "burned" / output_name
+    if has_content(output):
+        print(f"已有 {output.name}，跳过烧录", flush=True)
+        return
 
-    missing = [name for name in ("ffmpeg", "deno", "videocaptioner") if shutil.which(name) is None]
-    if missing:
-        print(f"当前 PATH 找不到 {', '.join(missing)}，请检查 yt-dlp 环境。", file=sys.stderr)
+    output.parent.mkdir(exist_ok=True)
+    previous_output = video.with_name(output_name)
+    if has_content(previous_output):
+        previous_output.replace(output)
+        print(f"已将烧录成品移至 {output}，跳过烧录", flush=True)
+        return
+
+    print(f"使用 VideoCaptioner 烧录字幕：{subtitle.name}", flush=True)
+    with TemporaryDirectory(prefix=".burn-", dir=output.parent) as temp_dir:
+        temp_path = Path(temp_dir)
+        single_line = temp_path / "subtitle.srt"
+        subtitle_text = subtitle.read_text(encoding="utf-8-sig")
+        single_line.write_text(single_line_srt(subtitle_text), encoding="utf-8")
+        rendered = temp_path / "video.mp4"
+        subprocess.run([
+            "videocaptioner", "synthesize", str(video), "-s", str(single_line),
+            "--subtitle-mode", "hard", "-o", str(rendered),
+        ], check=True)
+        if not has_content(rendered):
+            raise PostProcessingError(f"VideoCaptioner 未生成视频：{output.name}")
+        rendered.replace(output)
+    print(f"硬字幕视频已保存：{output}", flush=True)
+
+
+def load_burn_queue(queue_file):
+    try:
+        downloads = json.loads(queue_file.read_text(encoding="utf-8"))
+        if downloads and all(
+            has_content(Path(video)) and (subtitle is None or has_content(Path(subtitle)))
+            for video, subtitle in downloads
+        ):
+            return downloads
+    except FileNotFoundError:
+        return None
+    except (ValueError, TypeError):
+        pass
+    print("烧录队列缓存失效，将重新检查下载文件。", flush=True)
+    return None
+
+
+def download_then_burn(url, options, queue_file):
+    downloads = load_burn_queue(queue_file)
+    if downloads is None:
+        print("下载阶段：下载视频和英文字幕。", flush=True)
+        collector = CollectDownloadsPP()
+        with PlaylistDownloader(options) as downloader:
+            downloader.add_post_processor(collector, when="after_move")
+            status = downloader.download([url])
+        if status or not collector.downloads:
+            print("下载阶段未完成。修复上方错误后，重新运行原命令可继续下载。", file=sys.stderr)
+            return status or 1
+
+        downloads = collector.downloads
+        temp_file = queue_file.with_suffix(".tmp")
+        temp_file.write_text(json.dumps(downloads, ensure_ascii=False), encoding="utf-8")
+        temp_file.replace(queue_file)
+    else:
+        print("已找到完整的下载缓存，继续字幕烧录。", flush=True)
+
+    status = burn_downloads(downloads)
+    if status == 0:
+        queue_file.unlink()
+    return status
+
+
+def burn_downloads(downloads):
+    print("烧录阶段：按列表顺序处理英文字幕。", flush=True)
+    for video, subtitle in downloads:
+        if subtitle is None:
+            continue
+        try:
+            burn_subtitles(Path(video), Path(subtitle))
+        except (OSError, UnicodeError, PostProcessingError, subprocess.CalledProcessError) as error:
+            print(f"字幕烧录失败（{Path(video).name}）：{error}", file=sys.stderr)
+            return 1
+
+    return 0
+
+
+def burn_local_downloads(download_dir, target_id, *, is_playlist, first_only):
+    print("使用本地视频和英文字幕。", flush=True)
+    if is_playlist:
+        folders = [
+            path for path in download_dir.iterdir()
+            if path.is_dir() and path.name.endswith(f" [{target_id}]")
+        ]
+        video_name = re.compile(r"([0-9]+) - .+ \[[A-Za-z0-9_-]{11}\]$")
+    else:
+        folders = [download_dir] if download_dir.is_dir() else []
+        video_name = re.compile(rf".+ \[{re.escape(target_id)}\]$")
+
+    videos = {}
+    for folder in folders:
+        for video in sorted(folder.iterdir()):
+            if video.suffix[1:].lower() not in MEDIA_EXTENSIONS.video:
+                continue
+            match = video_name.fullmatch(video.stem)
+            if not match:
+                continue
+            index = int(match[1]) if is_playlist else 0
+            if (is_playlist and first_only and index != 1) or not has_content(video):
+                continue
+            key = (index, video.with_suffix(""))
+            if key not in videos or video.suffix.lower() == ".mp4":
+                videos[key] = video
+
+    downloads = []
+    for key, video in sorted(videos.items()):
+        matches = local_english_subtitles(key[1])
+        if matches:
+            subtitle = matches["en"] if "en" in matches else next(iter(matches.values()))
+            downloads.append((video, subtitle))
+        else:
+            print(f"缺少英文 SRT 字幕，跳过 {video.name}", flush=True)
+
+    if not downloads:
+        print(f"在 {download_dir} 中找不到该链接对应的视频和英文 SRT 文件。", file=sys.stderr)
         return 1
+    return burn_downloads(downloads)
 
-    url = None
-    if args.url is not None:
-        try:
-            url, is_playlist = youtube_url(args.url)
-        except ValueError:
-            parser.error("--url 需要有效的 YouTube 视频或播放列表链接。")
-    while url is None:
-        value = input("请粘贴 YouTube 视频或播放列表链接（留空退出）：")
-        if not value.strip():
-            return 0
-        try:
-            url, is_playlist = youtube_url(value)
-        except ValueError:
-            print("请粘贴有效的 YouTube 视频或播放列表链接。")
 
-    download_dir = DOWNLOAD_DIR
+def download_options(args, parser, download_dir, is_playlist):
     filename = "%(title).150B [%(id)s].%(ext)s"
     if is_playlist:
         filename = f"%(playlist_title,playlist_id).120B [%(playlist_id)s]/%(playlist_index)03d - {filename}"
-    else:
-        download_dir = DOWNLOAD_DIR / "single"
 
     options = {
         "format": "bestvideo*[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]",
@@ -305,8 +370,15 @@ def main():
     }
     if is_playlist and args.first_only:
         options.update(playlist_items="1", lazy_playlist=True)
-    if browser_spec is not None:
-        options["cookiesfrombrowser"] = browser_spec
+    if args.cookies_from_browser is not None:
+        browser = args.cookies_from_browser.strip()
+        if not browser:
+            parser.error("--cookies-from-browser 需要指定浏览器。")
+        try:
+            parsed = parse_options(["--ignore-config", f"--cookies-from-browser={browser}"])
+        except OptParseError:
+            parser.error("--cookies-from-browser 的浏览器或配置格式无效，请查看 --help。")
+        options["cookiesfrombrowser"] = parsed.ydl_opts["cookiesfrombrowser"]
     else:
         while True:
             header = args.cookie if args.cookie is not None else prompt_cookie()
@@ -319,23 +391,81 @@ def main():
                 if args.cookie is not None:
                     parser.error(str(error))
                 print(error, file=sys.stderr)
+    return options
 
+
+def main():
+    parser = argparse.ArgumentParser(description="下载最高 1080p 的 YouTube 视频，并烧录可用的英文字幕。")
+    parser.add_argument("--first-only", action="store_true", help="试跑模式，仅处理播放列表第一条视频。")
+    parser.add_argument("--skip-download", action="store_true", help="跳过下载，仅烧录已保存在本地的视频和英文 SRT。")
+    parser.add_argument("--url", metavar="URL", help="YouTube 视频或播放列表链接。省略时交互询问。")
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument(
+        "--cookie",
+        metavar="HEADER",
+        help="YouTube 的 Cookie 请求头，例如 'name=value; other=value'。留空则匿名访问。",
+    )
+    auth.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER[+KEYRING][:PROFILE][::CONTAINER]",
+        help="使用已登录 YouTube 的浏览器会话，例如 firefox、chrome 或 'chrome:Profile 1'。",
+    )
+    args = parser.parse_args()
+
+    required = ["ffmpeg", "videocaptioner"]
+    if not args.skip_download:
+        required.append("deno")
+    missing = [name for name in required if shutil.which(name) is None]
+    if missing:
+        print(f"当前 PATH 找不到 {', '.join(missing)}，请检查 yt-dlp 环境。", file=sys.stderr)
+        return 1
+
+    url = None
+    if args.url is not None:
+        try:
+            url, is_playlist = youtube_url(args.url)
+        except ValueError:
+            parser.error("--url 需要有效的 YouTube 视频或播放列表链接。")
+    while url is None:
+        value = input("请粘贴 YouTube 视频或播放列表链接（留空退出）：")
+        if not value.strip():
+            return 0
+        try:
+            url, is_playlist = youtube_url(value)
+        except ValueError:
+            print("请粘贴有效的 YouTube 视频或播放列表链接。")
+
+    download_dir = DOWNLOAD_DIR if is_playlist else DOWNLOAD_DIR / "single"
+    options = None if args.skip_download else download_options(args, parser, download_dir, is_playlist)
     print(f"保存位置：{download_dir}")
     if is_playlist:
-        mode = "试跑模式，仅下载第一条视频。" if args.first_only else "正在处理完整播放列表。"
+        mode = "试跑模式，仅处理第一条视频。" if args.first_only else "正在处理播放列表。"
     else:
         mode = "正在处理单个视频。"
     print(mode, flush=True)
+
+    query = parse_qs(urlsplit(url).query)
+    target_id = query["list" if is_playlist else "v"][0]
+    cache_key = f"playlist-{target_id}" if is_playlist else f"video-{target_id}"
+    cache_dir = DOWNLOAD_DIR / ".resume"
+    queue_name = f"{cache_key}.first" if is_playlist and args.first_only else cache_key
     try:
-        with PlaylistDownloader(options) as downloader:
-            downloader.add_post_processor(BurnSubtitlesPP(), when="after_move")
-            status = downloader.download([url])
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with locked_file(cache_dir / f"{cache_key}.lock", "a", block=False):
+            if args.skip_download:
+                return burn_local_downloads(
+                    download_dir, target_id, is_playlist=is_playlist, first_only=args.first_only,
+                )
+            return download_then_burn(url, options, cache_dir / f"{queue_name}.json")
     except CookieLoadError:
         print("无法读取 Cookie，请检查输入格式或所选浏览器配置。", file=sys.stderr)
         return 1
-    if status:
-        print("下载或字幕烧录失败，请查看上方日志。", file=sys.stderr)
-    return status
+    except BlockingIOError:
+        print("已有另一个进程在处理同一个视频或播放列表。", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"无法读写本地文件：{error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
@@ -344,5 +474,5 @@ if __name__ == "__main__":
     except EOFError:
         raise SystemExit(0) from None
     except KeyboardInterrupt:
-        print("\n下载已中止。", file=sys.stderr)
+        print("\n处理已中止。重新运行原命令可继续。", file=sys.stderr)
         raise SystemExit(130) from None

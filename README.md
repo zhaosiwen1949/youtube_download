@@ -39,13 +39,14 @@ python download_playlist.py
 
 ## 使用命令行参数
 
-同时提供 `--url` 和 `--cookie` 时，脚本会直接开始处理。下面的 Cookie 值仅用于演示格式，整段参数用引号包住，以便 Bash 正确处理空格和分号。
+同时提供 `--url` 和 `--cookie` 时，脚本会直接开始处理。下面以 Sparsity and Compression 播放列表为例，省略 `--cookie` 会提示输入 Cookie。
 
 ```bash
-python download_playlist.py --first-only \
-  --url 'https://www.youtube.com/playlist?list=PLMrJAkhIeNNSVjnsviglFoY2nXildDCcv' \
-  --cookie 'Cookie: name=value; other=value'
+python download_playlist.py \
+  --url 'https://www.youtube.com/playlist?list=PLMrJAkhIeNNRHP5UA-gIimsXLQyHXxRty'
 ```
+
+如果 YouTube 提示列表中有私人视频，请使用有权观看该视频的账号。列表内的下载错误需要处理完毕，脚本才会开始烧录。
 
 下载单个视频并匿名访问的示例。
 
@@ -60,7 +61,8 @@ python download_playlist.py --url 'https://www.youtube.com/watch?v=gXbThCXjZFM' 
 | `--url URL` | 指定单个视频或播放列表链接。省略时询问链接。 |
 | `--cookie HEADER` | 指定 Cookie 请求头。省略时询问 Cookie，除非选择了 `--cookies-from-browser`。传入 `--cookie ''` 可直接匿名访问。 |
 | `--cookies-from-browser BROWSER` | 读取指定浏览器的 Cookie，可指定 Profile。与 `--cookie` 二选一。 |
-| `--first-only` | 对播放列表只下载第一条视频。省略时处理整个播放列表。 |
+| `--first-only` | 只处理播放列表第一条视频。本地烧录时对应文件名中的 `001`。 |
+| `--skip-download` | 跳过下载，直接烧录指定链接对应的本地视频和英文 SRT。无需联网或输入 Cookie。 |
 | `--help` | 查看命令行帮助。 |
 
 ## 从 Windows Chrome 获取 Cookie
@@ -85,7 +87,7 @@ WSL 中的 `yt-dlp` 可以访问挂载在 `/mnt/c/` 下的 Windows Chrome 文件
 
 ## 字幕烧录与保存位置
 
-下载结束后，脚本会生成临时 SRT，将同一条字幕里的换行合并为空格，并在下一条开始时结束上一条，避免两条字幕同时显示。VideoCaptioner 会把处理后的字幕烧录到画面，下载的 SRT 会随原视频保留。可用指定播放列表的第一条视频试跑。
+播放列表分为两个阶段。脚本先下载所选的全部原视频和可用的英文字幕，全部成功后再按列表顺序烧录。没有英文字幕的视频仅保存原视频。烧录时，脚本生成临时 SRT，将同一条字幕里的换行合并为空格，并在下一条开始时结束上一条，避免两条字幕同时显示。下载的 SRT 会随原视频保留。可用其他列表的第一条视频试跑。
 
 ```bash
 python download_playlist.py --first-only \
@@ -93,25 +95,38 @@ python download_playlist.py --first-only \
   --cookie ''
 ```
 
-文件保存在脚本旁的 `downloads/` 中。单个视频保存在 `downloads/single/`，播放列表各有一个目录。视频文件名包含标题和 ID，列表视频还包含序号。
+文件保存在脚本旁的 `downloads/` 中。单个视频保存在 `downloads/single/`，播放列表各有一个目录。每个目录下的 `burned/` 子目录保存烧录成品。视频文件名包含标题和 ID，列表视频还包含序号。
 
 ```text
 downloads/
 ├── single/
 │   ├── 视频标题 [视频ID].mp4
-│   ├── 视频标题 [视频ID].single-line.burned.mp4
-│   └── 视频标题 [视频ID].en.srt
+│   ├── 视频标题 [视频ID].en.srt
+│   └── burned/
+│       └── 视频标题 [视频ID].single-line.burned.mp4
 └── 播放列表标题 [列表ID]/
     ├── 001 - 视频标题 [视频ID].mp4
-    ├── 001 - 视频标题 [视频ID].single-line.burned.mp4
-    └── 001 - 视频标题 [视频ID].en.srt
+    ├── 001 - 视频标题 [视频ID].en.srt
+    └── burned/
+        └── 001 - 视频标题 [视频ID].single-line.burned.mp4
 ```
 
-### 继续下载
+### 只烧录本地文件
+
+```bash
+python download_playlist.py --skip-download \
+  --url 'https://www.youtube.com/playlist?list=PLMrJAkhIeNNRHP5UA-gIimsXLQyHXxRty'
+```
+
+即使列表只下载了一部分，也可以烧录已有的视频。脚本按本地文件名的序号处理，跳过缺少英文 SRT 的视频和已完成的烧录成品。单个视频链接也支持这个参数。
+
+### 中断后继续
 
 中断后重新运行原命令即可继续，无需添加参数。脚本会在对应的下载目录中分别查找同一文件名前缀的视频和英文 `.srt`。已有视频或字幕会跳过对应下载，只补齐缺少的文件。已有视频即使是另一种容器格式（例如上次保存的 MKV），也可复用。
 
-请保留 `.part` 临时文件，`yt-dlp` 会在支持续传时接着下载。脚本会复用已完成的 `.single-line.burned.mp4`。如果更新了 SRT 并需要重新烧录，可以先移走对应的 `.single-line.burned.mp4` 再运行原命令。
+- 在下载阶段中断时，请保留 `.part` 临时文件。`yt-dlp` 会在服务端支持续传时从已有进度接着下载。
+- 在烧录阶段中断时，请保留 `downloads/.resume/` 和下载文件。脚本直接读取烧录队列，跳过 `burned/` 中的成品，从第一条未完成的视频继续。如果中断时 VideoCaptioner 正在处理一条视频，下次会从该条视频开头重新编码。
+- 重新处理时，脚本会把原先与源视频同目录的烧录成品移入 `burned/`。如果更新了 SRT 并需要重新烧录，请先移走旧的烧录成品再运行原命令。
 
 ## 常见问题
 
