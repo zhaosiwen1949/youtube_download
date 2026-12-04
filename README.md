@@ -1,16 +1,27 @@
 # YouTube 视频下载工具
 
-[download_playlist.py](download_playlist.py) 支持下载单个视频或整个播放列表，画质最高 1080p。每条视频优先下载人工提供的英文字幕，其次使用 YouTube 自动生成的英文字幕（CC）。字幕单独保存为 `.srt`。没有英文字幕时，仍会下载视频。
+[download_playlist.py](download_playlist.py) 支持下载单个 YouTube 视频或整个播放列表，画质最高 1080p。每条视频优先下载人工提供的英文字幕，其次使用 YouTube 自动生成的英文字幕（CC）。字幕保存为 `.srt`，并由 VideoCaptioner 烧录到独立的 `.single-line.burned.mp4` 文件。没有英文字幕时，仅保存原视频。
 
 ## 运行环境
 
-在项目目录打开终端，激活已经安装 `yt-dlp` 的 Conda 环境。`ffmpeg` 和 `deno` 需要能从当前终端调用。
+在项目目录激活 `yt-dlp` Conda 环境。首次使用时安装 [VideoCaptioner](https://github.com/WEIFENG2333/VideoCaptioner)。`ffmpeg` 需支持 `ass` 滤镜和 `libx264` 编码，`deno` 需能从当前终端调用。
 
 ```bash
 conda activate yt-dlp
+python -m pip install videocaptioner httpx
 python -m yt_dlp --version
+videocaptioner synthesize --help
 ffmpeg -version
 deno --version
+```
+
+如果 VideoCaptioner 1.4.2 提示 `Style preset not found: 'default'`，可从官方版本补齐 PyPI 包缺少的默认字幕样式。
+
+```bash
+style_dir="${XDG_DATA_HOME:-$HOME/.local/share}/VideoCaptioner/resource/subtitle_style"
+mkdir -p "$style_dir"
+curl -fL 'https://raw.githubusercontent.com/WEIFENG2333/VideoCaptioner/v1.4.2/resource/subtitle_style/ass-default.json' \
+  -o "$style_dir/ass-default.json"
 ```
 
 ## 交互式运行
@@ -50,7 +61,6 @@ python download_playlist.py --url 'https://www.youtube.com/watch?v=gXbThCXjZFM' 
 | `--cookie HEADER` | 指定 Cookie 请求头。省略时询问 Cookie，除非选择了 `--cookies-from-browser`。传入 `--cookie ''` 可直接匿名访问。 |
 | `--cookies-from-browser BROWSER` | 读取指定浏览器的 Cookie，可指定 Profile。与 `--cookie` 二选一。 |
 | `--first-only` | 对播放列表只下载第一条视频。省略时处理整个播放列表。 |
-| `--embed-subs` | 输出 MKV，把英文字幕嵌入为可开关的字幕轨，并保留独立的 `.srt`。 |
 | `--help` | 查看命令行帮助。 |
 
 ## 从 Windows Chrome 获取 Cookie
@@ -73,23 +83,27 @@ python download_playlist.py --first-only --cookies-from-browser firefox
 
 WSL 中的 `yt-dlp` 可以访问挂载在 `/mnt/c/` 下的 Windows Chrome 文件，但无法用 Linux 的解密方式读取 Windows Chrome 的登录 Cookie。使用 Windows Chrome 时，按上一节的步骤复制请求头即可。[Chrome Cookie 加密说明](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html) · [yt-dlp 实现](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/cookies.py)
 
-## 字幕嵌入与保存位置
+## 字幕烧录与保存位置
 
-加上 `--embed-subs` 可以生成带独立字幕轨的 MKV。字幕可在播放器里开关，视频和音频无需重新编码。
+下载结束后，脚本会生成临时 SRT，将同一条字幕里的换行合并为空格，并在下一条开始时结束上一条，避免两条字幕同时显示。VideoCaptioner 会把处理后的字幕烧录到画面，下载的 SRT 会随原视频保留。可用指定播放列表的第一条视频试跑。
 
 ```bash
-python download_playlist.py --first-only --embed-subs
+python download_playlist.py --first-only \
+  --url 'https://www.youtube.com/watch?v=jNC0jxb0OxE&list=PLMrJAkhIeNNT_Xh3Oy0Y4LTj0Oxo8GqsC' \
+  --cookie ''
 ```
 
-文件保存在脚本旁的 `downloads/` 中。单个视频保存在 `downloads/single/`，文件名包含视频标题和 ID。播放列表各有一个目录，视频文件名还包含列表序号。例如开启字幕嵌入后的输出可以是下面这样。
+文件保存在脚本旁的 `downloads/` 中。单个视频保存在 `downloads/single/`，播放列表各有一个目录。视频文件名包含标题和 ID，列表视频还包含序号。
 
 ```text
 downloads/
 ├── single/
-│   ├── 视频标题 [视频ID].mkv
+│   ├── 视频标题 [视频ID].mp4
+│   ├── 视频标题 [视频ID].single-line.burned.mp4
 │   └── 视频标题 [视频ID].en.srt
 └── 播放列表标题 [列表ID]/
-    ├── 001 - 视频标题 [视频ID].mkv
+    ├── 001 - 视频标题 [视频ID].mp4
+    ├── 001 - 视频标题 [视频ID].single-line.burned.mp4
     └── 001 - 视频标题 [视频ID].en.srt
 ```
 
@@ -97,7 +111,7 @@ downloads/
 
 中断后重新运行原命令即可继续，无需添加参数。脚本会在对应的下载目录中分别查找同一文件名前缀的视频和英文 `.srt`。已有视频或字幕会跳过对应下载，只补齐缺少的文件。已有视频即使是另一种容器格式（例如上次保存的 MKV），也可复用。
 
-请保留 `.part` 临时文件，`yt-dlp` 会在支持续传时接着下载。使用 `--embed-subs` 时，脚本可用已有视频和字幕在本地重新封装为 MKV。
+请保留 `.part` 临时文件，`yt-dlp` 会在支持续传时接着下载。脚本会复用已完成的 `.single-line.burned.mp4`。如果更新了 SRT 并需要重新烧录，可以先移走对应的 `.single-line.burned.mp4` 再运行原命令。
 
 ## 常见问题
 

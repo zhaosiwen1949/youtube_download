@@ -3,16 +3,19 @@ import getpass
 import io
 import re
 import shutil
+import subprocess
 import sys
 from glob import escape
 from optparse import OptParseError
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
 try:
     from yt_dlp import YoutubeDL, parse_options
     from yt_dlp.cookies import CookieLoadError
-    from yt_dlp.utils import MEDIA_EXTENSIONS
+    from yt_dlp.postprocessor.common import PostProcessor
+    from yt_dlp.utils import MEDIA_EXTENSIONS, PostProcessingError
 except ModuleNotFoundError as error:
     if error.name != "yt_dlp":
         raise
@@ -22,6 +25,7 @@ except ModuleNotFoundError as error:
 DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads"
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 ENGLISH_LANG = re.compile(r"^en(?:[-.]|$)", re.IGNORECASE)
+SRT_TIMING = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+(\d{2}:\d{2}:\d{2}[,.]\d{3})")
 
 
 def youtube_url(value):
@@ -114,7 +118,7 @@ class PlaylistDownloader(YoutubeDL):
             return existing
 
         # yt-dlp uses default_overwrite=False for the final video. The selected
-        # container may differ from the file on disk, for example after embedding subtitles.
+        # container may differ from the file on disk for older downloads.
         for filename in filepaths:
             path = Path(filename)
             if not path.suffix:
@@ -163,14 +167,75 @@ class PlaylistDownloader(YoutubeDL):
         return None
 
 
+def single_line_srt(source):
+    cues = []
+    for block in re.split(r"\n\s*\n", source.strip()):
+        lines = block.splitlines()
+        timing = SRT_TIMING.match(lines[1]) if len(lines) >= 3 else None
+        if timing is None:
+            raise PostProcessingError("SRT 字幕格式无效，无法生成单行字幕。")
+        start, end = (value.replace(".", ",") for value in timing.groups())
+        cues.append((start, end, " ".join(line.strip() for line in lines[2:])))
+
+    # YouTube rolling captions overlap. Switch to the new cue at its start time.
+    cues.sort(key=lambda cue: cue[0])
+    blocks = []
+    for index, (start, end, text) in enumerate(cues):
+        if index + 1 < len(cues):
+            end = min(end, cues[index + 1][0])
+        if start < end:
+            blocks.append(f"{len(blocks) + 1}\n{start} --> {end}\n{text}\n")
+    if not blocks:
+        raise PostProcessingError("SRT 字幕没有可烧录的字幕段。")
+    return "\n".join(blocks)
+
+
+class BurnSubtitlesPP(PostProcessor):
+    def run(self, info):
+        video = Path(info["filepath"])
+        subtitles = info.get("requested_subtitles")
+        if not subtitles:
+            return [], info
+
+        track = next(iter(subtitles.values()))
+        subtitle_path = track.get("filepath")
+        if not subtitle_path:
+            raise PostProcessingError(f"英文字幕下载失败，无法烧录：{video.name}")
+
+        subtitle = Path(subtitle_path)
+        if subtitle.suffix.lower() != ".srt" or not subtitle.is_file():
+            raise PostProcessingError(f"找不到可烧录的 SRT 字幕：{subtitle}")
+
+        output = video.with_name(f"{video.stem}.single-line.burned.mp4")
+        if output.is_file() and output.stat().st_size > 0:
+            self.to_screen(f"已有 {output.name}，跳过烧录")
+            return [], info
+
+        self.to_screen(f"使用 VideoCaptioner 烧录字幕：{subtitle.name}")
+        try:
+            with TemporaryDirectory(prefix=".burn-", dir=video.parent) as temp_dir:
+                temp_path = Path(temp_dir)
+                single_line = temp_path / "subtitle.srt"
+                subtitle_text = subtitle.read_text(encoding="utf-8-sig")
+                single_line.write_text(single_line_srt(subtitle_text), encoding="utf-8")
+                rendered = temp_path / "video.mp4"
+                subprocess.run([
+                    "videocaptioner", "synthesize", str(video), "-s", str(single_line),
+                    "--subtitle-mode", "hard", "-o", str(rendered),
+                ], check=True)
+                if not rendered.is_file() or rendered.stat().st_size == 0:
+                    raise PostProcessingError(f"VideoCaptioner 未生成视频：{output.name}")
+                rendered.replace(output)
+        except (OSError, UnicodeError, subprocess.CalledProcessError) as error:
+            raise PostProcessingError(f"字幕烧录失败（{video.name}）：{error}") from error
+
+        self.to_screen(f"硬字幕视频已保存：{output}")
+        return [], info
+
+
 def main():
-    parser = argparse.ArgumentParser(description="下载 YouTube 视频或播放列表及英文字幕，画质最高 1080p。")
+    parser = argparse.ArgumentParser(description="下载最高 1080p 的 YouTube 视频，并烧录可用的英文字幕。")
     parser.add_argument("--first-only", action="store_true", help="试跑模式，仅下载播放列表第一条视频。")
-    parser.add_argument(
-        "--embed-subs",
-        action="store_true",
-        help="输出 MKV 视频，嵌入可开关的英文字幕轨，同时保留独立的 SRT 文件。",
-    )
     parser.add_argument("--url", metavar="URL", help="YouTube 视频或播放列表链接。省略时交互询问。")
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument(
@@ -195,7 +260,7 @@ def main():
             parser.error("--cookies-from-browser 的浏览器或配置格式无效，请查看 --help。")
         browser_spec = parsed.ydl_opts["cookiesfrombrowser"]
 
-    missing = [name for name in ("ffmpeg", "deno") if shutil.which(name) is None]
+    missing = [name for name in ("ffmpeg", "deno", "videocaptioner") if shutil.which(name) is None]
     if missing:
         print(f"当前 PATH 找不到 {', '.join(missing)}，请检查 yt-dlp 环境。", file=sys.stderr)
         return 1
@@ -223,7 +288,8 @@ def main():
         download_dir = DOWNLOAD_DIR / "single"
 
     options = {
-        "format": "bestvideo*[height<=1080]+bestaudio/best[height<=1080]",
+        "format": "bestvideo*[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]",
+        "merge_output_format": "mp4",
         "paths": {"home": str(download_dir)},
         "outtmpl": filename,
         "noplaylist": not is_playlist,
@@ -239,12 +305,6 @@ def main():
     }
     if is_playlist and args.first_only:
         options.update(playlist_items="1", lazy_playlist=True)
-    if args.embed_subs:
-        options.update(merge_output_format="mkv", final_ext="mkv")
-        options["postprocessors"].extend([
-            {"key": "FFmpegVideoRemuxer", "preferedformat": "mkv"},
-            {"key": "FFmpegEmbedSubtitle", "already_have_subtitle": True},
-        ])
     if browser_spec is not None:
         options["cookiesfrombrowser"] = browser_spec
     else:
@@ -268,12 +328,13 @@ def main():
     print(mode, flush=True)
     try:
         with PlaylistDownloader(options) as downloader:
+            downloader.add_post_processor(BurnSubtitlesPP(), when="after_move")
             status = downloader.download([url])
     except CookieLoadError:
         print("无法读取 Cookie，请检查输入格式或所选浏览器配置。", file=sys.stderr)
         return 1
     if status:
-        print("处理过程中有下载错误，请查看上方日志。", file=sys.stderr)
+        print("下载或字幕烧录失败，请查看上方日志。", file=sys.stderr)
     return status
 
 
